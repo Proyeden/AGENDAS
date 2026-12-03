@@ -2821,7 +2821,7 @@ const dateKey = dt => `${dt.getFullYear()}-${String(dt.getMonth()+1).padStart(2,
 // segundo plano) se actualiza sin que nadie la cierre a mano. Cuando se sube una
 // versión nueva, se toca el botón "Publicar versión" (o se corre publicarVersion)
 // para avisar a las demás.
-const APP_VERSION = 165;
+const APP_VERSION = 168;
 let _recargando = false;
 
 async function chequearVersion(){
@@ -3288,9 +3288,17 @@ let _hashMedicloud = '';
 // dispositivo. Mientras haya una respuesta fresca, el feed es la verdad y el
 // respaldo no tiene nada que aportar.
 let _mcFresco = 0;
+// Y cuándo contestaron TODOS los feeds, no solo alguno. Para concluir que un
+// día se quedó sin citas porque las cancelaron hace falta esto: son cuatro
+// feeds, y con uno respondiendo un día vacío puede ser nada más el feed que
+// faltó. Para eso sí hay que estar seguro: publicar encima de un paciente que
+// existe es peor que dejar un espacio sin ofrecer un rato más.
+let _mcCompleto = 0;
 const MC_FRESCO_MS = 30 * 60 * 1000;   // media hora
 const mcHayFresco = () => (Date.now() - _mcFresco) < MC_FRESCO_MS;
 window.mcHayFresco = mcHayFresco;
+const mcTodoContesto = () => (Date.now() - _mcCompleto) < MC_FRESCO_MS;
+window.mcTodoContesto = mcTodoContesto;
 
 async function guardarMedicloudFirebase(){
   if(!_db) return;
@@ -3382,7 +3390,10 @@ function recordarOcupacion(){
       const lista = _ocupRecordada[e.date] || (_ocupRecordada[e.date] = []);
       // Una misma cita puede cambiar de hora: se reemplaza por su id.
       const i = lista.findIndex(x => x.id === e.id);
-      const dato = { id:e.id, d:e.doctor, i:ini, f:fin };
+      // De qué fuente vino. Sin esto no se puede distinguir «esta cita se
+      // canceló» de «esta fuente no contestó», que es justo lo que hacía que
+      // un espacio cancelado no volviera nunca.
+      const dato = { id:e.id, d:e.doctor, i:ini, f:fin, s:e.source || 'agenda' };
       if(i >= 0){
         if(lista[i].i !== ini || lista[i].f !== fin){ lista[i] = dato; cambios++; }
       } else { lista.push(dato); cambios++; }
@@ -3437,23 +3448,41 @@ function ocupacionFantasma(doctorId, fecha){
   // tiene nada que aportar. Esta memoria existe para cubrir una lectura que
   // FALLÓ, no para competir con una que salió bien. Y de paso se olvida lo que
   // ya no tiene cita, así deja de crecer para siempre.
+  // El olvido va POR FUENTE, no todo o nada.
+  //
+  // Antes hacía falta que las TRES fuentes contestaran para soltar un rato. El
+  // problema: una cita web cancelada desaparece de la lista igual que una
+  // lectura fallida, así que mientras el feed de MediCloud no respondiera —van
+  // por proxies y a veces tardan— el rato de un paciente que canceló seguía
+  // tapado. En la agenda se veía libre y el sistema de citas no lo ofrecía
+  // nunca. De ahí el «a veces»: dependía de si los feeds habían contestado.
+  //
+  // Ahora cada recuerdo sabe de dónde vino, y si SU fuente contestó y no lo
+  // trajo, es que ya no existe: se suelta. Los recuerdos viejos, sin fuente
+  // anotada, siguen con la regla anterior.
   const oc = ocupacionConocida();
-  if(oc.ok){
-    const quedan = lista.filter(x => presentes.has(x.id));
-    if(quedan.length !== lista.length){
-      const sueltos = lista.filter(x => !presentes.has(x.id));
-      console.log(`🧹 ${fecha}: se olvidaron ${sueltos.length} rato(s) sin cita — ` +
-        sueltos.map(x => `${tFmt(x.i)}-${tFmt(x.f)}`).join(', '));
-      if(quedan.length) _ocupRecordada[fecha] = quedan; else delete _ocupRecordada[fecha];
-      try{ localStorage.setItem('ag_ocupacion', JSON.stringify(_ocupRecordada)); }catch(_){}
-    }
-    return [];
-  }
+  const fuenteContesto = (f) =>
+      f === 'medicloud' ? (OCUP.medicloud && mcTodoContesto())
+    : f === 'online'    ? OCUP.web
+    : f === 'agenda'    ? OCUP.agenda
+    : oc.ok;                                  // recuerdo viejo, sin fuente
 
-  // Alguna fuente no contestó: acá sí se respeta el recuerdo, que es para lo
-  // que está. Pero se dice en voz alta, porque un rato bloqueado en silencio
-  // es justo lo que costó dos semanas encontrar.
-  const fantasmas = lista.filter(x => x.d === doctorId && !presentes.has(x.id));
+  const ausentes = lista.filter(x => !presentes.has(x.id));
+  const sueltos  = ausentes.filter(x => fuenteContesto(x.s));
+  if(sueltos.length){
+    const fuera = new Set(sueltos.map(x => x.id));
+    const quedan = lista.filter(x => !fuera.has(x.id));
+    console.log(`🧹 ${fecha}: se olvidaron ${sueltos.length} rato(s) sin cita — ` +
+      sueltos.map(x => `${tFmt(x.i)}-${tFmt(x.f)}`).join(', '));
+    if(quedan.length) _ocupRecordada[fecha] = quedan; else delete _ocupRecordada[fecha];
+    try{ localStorage.setItem('ag_ocupacion', JSON.stringify(_ocupRecordada)); }catch(_){}
+  }
+  if(oc.ok) return [];
+
+  // Lo que queda es de una fuente que NO contestó: eso sí se respeta, que es
+  // para lo que está. Pero se dice en voz alta, porque un rato bloqueado en
+  // silencio es justo lo que costó dos semanas encontrar.
+  const fantasmas = ausentes.filter(x => x.d === doctorId && !fuenteContesto(x.s));
   if(fantasmas.length && !_fantAvisado.has(fecha)){
     _fantAvisado.add(fecha);
     console.warn(`👻 ${fecha}: ${fantasmas.length} rato(s) se respetan de memoria ` +
@@ -3495,10 +3524,15 @@ function recordarConteos(){
       if(e.status === 'cancelled') continue;
       nuevo[e.date] = (nuevo[e.date] || 0) + 1;
     }
-    // Se conserva el número MÁS ALTO conocido de cada día. Si una carga a
-    // medias trae menos citas, no se rebaja la vara.
+    // Si el feed contestó, lo que trae es la verdad y la vara se pone ahí
+    // —aunque sea más abajo: alguien canceló—. Si no contestó, se conserva el
+    // número más alto conocido, para que una carga a medias no rebaje la vara.
+    const feedAlDia = OCUP.medicloud && mcTodoContesto();
+    if(feedAlDia){
+      for(const f of Object.keys(_conteoPorDia)) if(!nuevo[f] && f >= hoy) delete _conteoPorDia[f];
+    }
     for(const [f, n] of Object.entries(nuevo)){
-      _conteoPorDia[f] = Math.max(_conteoPorDia[f] || 0, n);
+      _conteoPorDia[f] = feedAlDia ? n : Math.max(_conteoPorDia[f] || 0, n);
     }
     for(const f of Object.keys(_conteoPorDia)) if(f < hoy) delete _conteoPorDia[f];
     localStorage.setItem('ag_conteo_dia', JSON.stringify(_conteoPorDia));
@@ -3506,12 +3540,30 @@ function recordarConteos(){
 }
 
 // ¿Este día perdió sus citas? Devuelve cuántas se esperaban, o 0 si está bien.
+//
+// Ojo con el caso que esta red no distinguía: un día cuyas citas de MediCloud
+// se CANCELARON de verdad también llega a cero. Y como la vara solo subía,
+// ese día quedaba congelado —se republicaban sus horarios viejos tal cual—
+// hasta que la fecha pasara. El espacio del paciente que canceló no volvía a
+// ofrecerse nunca. Era la causa principal de «cancelan y el espacio no vuelve».
+//
+// La diferencia está en si el feed contestó. Si contestó y dice cero, ese cero
+// es un dato: se baja la vara y el día se vuelve a calcular. Si no contestó,
+// no se sabe nada y el día se deja como estaba, que es para lo que se hizo.
 function diaSospechoso(fecha){
   const esperadas = _conteoPorDia[fecha] || 0;
   if(!esperadas) return 0;
   const hay = events.filter(e => e.date === fecha && e.source === 'medicloud' &&
                                  e.status !== 'cancelled').length;
-  return hay === 0 ? esperadas : 0;
+  if(hay > 0) return 0;
+  if(OCUP.medicloud && mcTodoContesto()){
+    console.log(`✅ ${fecha}: MediCloud contestó entero y ya no tiene citas — se ` +
+      `cancelaron. Se libera el día.`);
+    delete _conteoPorDia[fecha];
+    try{ localStorage.setItem('ag_conteo_dia', JSON.stringify(_conteoPorDia)); }catch(_){}
+    return 0;
+  }
+  return esperadas;
 }
 
 function guardarMedicloudLocal(){
@@ -4766,7 +4818,14 @@ async function loadCitasOnline(){
     const evs = [];
     snap.forEach(d => {
       const c = { ...d.data(), ...(datos[d.id] || {}) };
-      if (c.estado === 'cancelada') return;
+      if (c.estado === 'cancelada'){
+        // No basta con no importarla: su rato quedó anotado en la memoria de
+        // ocupación cuando sí existía, y ahí se quedaría tapando el espacio.
+        // Cancelar es exactamente el caso para el que `olvidarOcupacion` se
+        // escribió, y hasta ahora nadie la llamaba desde acá.
+        try{ olvidarOcupacion('online_' + d.id); }catch(_){}
+        return;
+      }
       // Pamela no figura en la agenda: su cita no se importa.
       if (c.medicoId === 'pamela') return;
       // Antes: cualquier medicoId desconocido caía en 'denis' y aparecía en su
@@ -4775,7 +4834,15 @@ async function loadCitasOnline(){
       const doctorId = CITAS_TO_MEDICO[c.medicoId] || MEDICO_MAP[c.medicoId];
       if(!doctorId){ console.warn('cita con médico desconocido:', c.medicoId); return; }
       const clinicId = (c.clinica && CLINIC_MAP[c.clinica]) ? CLINIC_MAP[c.clinica] : 'clinic1';
-      const durCita = duracionCitaOnline(doctorId, c.fecha, c.hora || '08:00', 'online_'+d.id);
+      // Los minutos que de verdad se le ofrecieron al paciente, si la cita los
+      // trae. Deducirlos era la causa de que un espacio publicado de 45 se
+      // reservara como 30 —a las 16:00 quedan justo 60 hasta las 17:00 y la
+      // regla de cadencia los parte en 30+30— y de que los 15 minutos
+      // sobrantes se volvieran a ofrecer encima del mismo paciente.
+      // Las citas viejas no lo traen: para esas se sigue deduciendo.
+      const durCita = (Number(c.durMin) > 0)
+        ? Number(c.durMin)
+        : duracionCitaOnline(doctorId, c.fecha, c.hora || '08:00', 'online_'+d.id);
       evs.push({
         id: 'online_' + d.id,
         doctor: doctorId,
@@ -5105,6 +5172,7 @@ async function _sincronizarAhora(){
   // marca el respaldo se mezclaba en cada publicación y revivía a los
   // pacientes ya cancelados.
   if(feedsUtiles) _mcFresco = Date.now();
+  if(feedsUtiles && !failedFeeds.length) _mcCompleto = Date.now();
 
   events=events.filter(e=>e.source!=='medicloud');
   rescatadas.forEach(e => events.push(e));
@@ -15047,6 +15115,13 @@ async function qReject(id){
   ev.status='cancelled';
   await DB.save(ev);
   await actualizarEstadoCita(ev, 'cancelada');
+  // Rechazar libera ese rato, así que hay que publicarlo. Faltaba: borrar una
+  // cita sí republicaba, pero rechazar una pendiente no. Las de la web se
+  // arreglaban solas unos segundos después —cambia su estado en la base de
+  // citas y el escuchador lo nota—, pero una manual o de MediCloud cancelada
+  // desde acá se quedaba esperando al repaso de los 15 minutos.
+  try{ olvidarOcupacion(ev.id); }catch(_){}
+  publicarHorarios(ev.date ? [ev.date] : null, 'cita rechazada').catch(()=>{});
   render(); openPendingModal();
 }
 // Propaga el estado a la colección 'citas' del Firebase de citas (para reservas
